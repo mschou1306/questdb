@@ -40,7 +40,7 @@ final class SchemaGroupsRequest {
     final TableToken.Type kind;
     final String name;
     final int[] objectIds;
-    final String type;
+    final Operation type;
     final String version;
     private final String json;
     private int pos;
@@ -49,25 +49,21 @@ final class SchemaGroupsRequest {
         this.json = json;
         Map<String, Object> fields = new HashMap<>();
         expect('{');
-        if (!take('}')) {
-            do {
-                String key = string();
-                if (fields.containsKey(key)) {
-                    throw invalid();
-                }
-                expect(':');
-                Object value;
-                if ("objectIds".equals(key)) {
-                    value = ids();
-                } else if ("groupId".equals(key) && takeNull()) {
-                    value = null;
-                } else {
-                    value = string();
-                }
-                fields.put(key, value);
-            } while (take(','));
-            expect('}');
-        }
+        do {
+            String key = string();
+            if (fields.containsKey(key)) {
+                throw invalid();
+            }
+            expect(':');
+            Object value = switch (key) {
+                case "objectIds" -> ids();
+                case "groupId" -> takeNull() ? null : string();
+                case "kind", "name", "type", "version" -> string();
+                default -> throw invalid();
+            };
+            fields.put(key, value);
+        } while (take(','));
+        expect('}');
         whitespace();
         if (pos != json.length()) {
             throw invalid();
@@ -80,15 +76,19 @@ final class SchemaGroupsRequest {
             case "liveview" -> TableToken.Type.LIVE_VIEW;
             default -> throw invalid();
         };
-        type = required(fields, "type");
+        type = switch (required(fields, "type")) {
+            case "create" -> Operation.CREATE;
+            case "delete" -> Operation.DELETE;
+            case "move" -> Operation.MOVE;
+            default -> throw invalid();
+        };
         name = (String) fields.get("name");
         groupId = (String) fields.get("groupId");
         objectIds = (int[]) fields.get("objectIds");
         boolean valid = switch (type) {
-            case "create" -> fields.size() == 4 && name != null;
-            case "delete" -> fields.size() == 4 && groupId != null;
-            case "move" -> fields.size() == 5 && fields.containsKey("groupId") && objectIds != null;
-            default -> false;
+            case CREATE -> fields.size() == 4 && name != null;
+            case DELETE -> fields.size() == 4 && groupId != null;
+            case MOVE -> fields.size() == 5 && fields.containsKey("groupId") && objectIds != null;
         };
         if (!valid) {
             throw invalid();
@@ -232,5 +232,11 @@ final class SchemaGroupsRequest {
             }
             pos++;
         }
+    }
+
+    enum Operation {
+        CREATE,
+        DELETE,
+        MOVE
     }
 }

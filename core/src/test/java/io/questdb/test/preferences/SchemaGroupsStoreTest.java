@@ -45,6 +45,7 @@ import org.junit.Assert;
 import org.junit.Test;
 
 import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.regex.Matcher;
@@ -307,15 +308,21 @@ public class SchemaGroupsStoreTest extends AbstractCairoTest {
     }
 
     @Test
-    public void testWriteFailureLeavesMemoryAndDiskUnchanged() throws Exception {
+    public void testWriteFailureKeepsMemoryConsistentWithDisk() throws Exception {
         AtomicInteger fail = new AtomicInteger();
+        AtomicBoolean renamed = new AtomicBoolean();
         FilesFacadeImpl facade = new FilesFacadeImpl() {
             @Override
             public int rename(LPSZ from, LPSZ to) {
                 if (fail.get() == 1 && Utf8s.endsWithAscii(to, SchemaGroupsStore.FILE_NAME)) {
                     return -1;
                 }
-                return super.rename(from, to);
+                int result = super.rename(from, to);
+                if (fail.get() == 3 && result == Files.FILES_RENAME_OK
+                        && Utf8s.endsWithAscii(to, SchemaGroupsStore.FILE_NAME)) {
+                    renamed.set(true);
+                }
+                return result;
             }
 
             @Override
@@ -324,6 +331,15 @@ public class SchemaGroupsStoreTest extends AbstractCairoTest {
                     throw CairoException.critical(5).put("Injected schema groups sync failure");
                 }
                 super.msync(addr, len, async);
+            }
+
+            @Override
+            public void fsyncAndClose(long fd) {
+                if (fail.get() == 3 && renamed.compareAndSet(true, false)) {
+                    close(fd);
+                    throw CairoException.critical(5).put("Injected schema groups directory sync failure");
+                }
+                super.fsyncAndClose(fd);
             }
         };
         assertMemoryLeak(() -> {
@@ -351,6 +367,22 @@ public class SchemaGroupsStoreTest extends AbstractCairoTest {
                     SchemaGroupsStore restarted = new SchemaGroupsStore(testEngine);
                     restarted.init(false);
                     Assert.assertEquals(before, snapshot(restarted, EDITOR));
+                }
+                if (!facade.isRestrictedFileSystem()) {
+                    fail.set(3);
+                    try {
+                        update(store, "table", "\"type\":\"create\",\"name\":\"Failure\"");
+                        Assert.fail();
+                    } catch (CairoException expected) {
+                        Assert.assertTrue(expected.isCritical());
+                    } finally {
+                        fail.set(0);
+                    }
+                    String after = snapshot(store, EDITOR);
+                    Assert.assertTrue(after.contains("\"name\":\"Failure\""));
+                    SchemaGroupsStore restarted = new SchemaGroupsStore(testEngine);
+                    restarted.init(false);
+                    Assert.assertEquals(after, snapshot(restarted, EDITOR));
                 }
                 Assert.assertTrue(update(store, "table", "\"type\":\"create\",\"name\":\"Retry\"").contains("\"name\":\"Retry\""));
             } finally {

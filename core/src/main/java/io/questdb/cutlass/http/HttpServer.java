@@ -259,10 +259,12 @@ public class HttpServer implements Closeable {
             });
         }
 
+        final ObjHashSet<String> schemaGroupsUrls = new ObjHashSet<>();
+        schemaGroupsUrls.add(httpServerConfiguration.getContextPathWebConsole() + "/schema-groups");
         server.bind(new HttpRequestHandlerFactory() {
             @Override
             public ObjHashSet<String> getUrls() {
-                return httpServerConfiguration.getContextPathSchemaGroups();
+                return schemaGroupsUrls;
             }
 
             @Override

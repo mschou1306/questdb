@@ -59,6 +59,7 @@ import java.util.UUID;
 public final class SchemaGroupsStore {
     public static final String FILE_NAME = "_schema_groups~store";
     public static final int MAX_REQUEST_BYTES = 65536;
+    // Persisted sections follow TableToken.Type.values(); changing that enum requires a format migration.
     private static final int FORMAT = 1;
     private static final int MAX_GROUPS = 256;
     private static final int MAX_NAME_LENGTH = 128;
@@ -100,9 +101,10 @@ public final class SchemaGroupsStore {
             boolean exists = configuration.getFilesFacade().exists(path.$());
             Layout loaded = exists ? readLayout(configuration, path.$(), restored) : new Layout(newVersion());
             if (restored || !exists) {
-                persist(loaded);
+                commit(loaded);
+            } else {
+                layout = loaded;
             }
-            layout = loaded;
         }
     }
 
@@ -111,21 +113,25 @@ public final class SchemaGroupsStore {
      */
     public synchronized void reconcile() {
         // The persisted monotonic table-ID generator prevents reuse within an instance.
-        Layout candidate = new Layout(layout);
+        if (!hasAssignments()) {
+            return;
+        }
+
         Map<Integer, TableToken> tokens = tokens();
-        boolean changed = false;
-        for (Section section : candidate.sections.values()) {
-            var iterator = section.assignments.entrySet().iterator();
-            while (iterator.hasNext()) {
-                var entry = iterator.next();
+        Layout candidate = null;
+        for (TableToken.Type kind : TableToken.Type.values()) {
+            Section section = layout.sections.get(kind);
+            for (var entry : section.assignments.entrySet()) {
                 TableToken token = tokens.get(entry.getKey());
-                if (token == null || candidate.sections.get(token.getType()) != section) {
-                    iterator.remove();
-                    changed = true;
+                if (token == null || token.getType() != kind) {
+                    if (candidate == null) {
+                        candidate = new Layout(layout);
+                    }
+                    candidate.sections.get(kind).assignments.remove(entry.getKey());
                 }
             }
         }
-        if (changed) {
+        if (candidate != null) {
             commit(candidate);
         }
     }
@@ -155,7 +161,8 @@ public final class SchemaGroupsStore {
 
     public synchronized void persistCheckpoint(CharSequence checkpointDbRoot) {
         try (Path destination = new Path().of(checkpointDbRoot).concat(FILE_NAME)) {
-            writeLayout(configuration, destination.$(), layout);
+            writeLayout(destination, layout);
+            TableUtils.fsyncDirDurable(configuration.getFilesFacade(), destination.parent().$());
         }
     }
 
@@ -170,10 +177,9 @@ public final class SchemaGroupsStore {
             throw CairoException.schemaGroupsOutOfDate();
         }
         Section current = layout.sections.get(request.kind);
-        String name = request.name;
-        switch (request.type) {
-            case "create" -> {
-                name = normalize(name);
+        Layout candidate = switch (request.type) {
+            case CREATE -> {
+                String name = normalize(request.name);
                 if (current.groups.size() >= MAX_GROUPS) {
                     throw SchemaGroupsRequest.invalid();
                 }
@@ -183,13 +189,21 @@ public final class SchemaGroupsStore {
                         throw SchemaGroupsRequest.invalid();
                     }
                 }
+                Layout next = new Layout(layout);
+                next.sections.get(request.kind).groups.put(UUID.randomUUID().toString(), name);
+                yield next;
             }
-            case "delete" -> {
+            case DELETE -> {
                 if (!current.groups.containsKey(request.groupId)) {
                     throw SchemaGroupsRequest.invalid();
                 }
+                Layout next = new Layout(layout);
+                Section section = next.sections.get(request.kind);
+                section.groups.remove(request.groupId);
+                section.assignments.values().removeIf(request.groupId::equals);
+                yield next;
             }
-            case "move" -> {
+            case MOVE -> {
                 if (request.groupId != null && !current.groups.containsKey(request.groupId)) {
                     throw SchemaGroupsRequest.invalid();
                 }
@@ -200,19 +214,8 @@ public final class SchemaGroupsStore {
                         throw SchemaGroupsRequest.invalid();
                     }
                 }
-            }
-            default -> throw SchemaGroupsRequest.invalid();
-        }
-
-        Layout candidate = new Layout(layout);
-        Section section = candidate.sections.get(request.kind);
-        switch (request.type) {
-            case "create" -> section.groups.put(UUID.randomUUID().toString(), name);
-            case "delete" -> {
-                section.groups.remove(request.groupId);
-                section.assignments.values().removeIf(request.groupId::equals);
-            }
-            case "move" -> {
+                Layout next = new Layout(layout);
+                Section section = next.sections.get(request.kind);
                 for (int id : request.objectIds) {
                     if (request.groupId == null) {
                         section.assignments.remove(id);
@@ -220,9 +223,9 @@ public final class SchemaGroupsStore {
                         section.assignments.put(id, request.groupId);
                     }
                 }
+                yield next;
             }
-            default -> throw SchemaGroupsRequest.invalid();
-        }
+        };
         commit(candidate);
         snapshot0(securityContext, true, sink);
     }
@@ -317,10 +320,9 @@ public final class SchemaGroupsStore {
         }
     }
 
-    private static void writeLayout(CairoConfiguration configuration, LPSZ destination, Layout value) {
+    private void writeLayout(Path target, Layout value) {
         FilesFacade ff = configuration.getFilesFacade();
-        try (Path target = new Path().of(destination);
-             Path pending = new Path().of(destination).put(".pending")) {
+        try (Path pending = new Path().of(target).put(".pending")) {
             // Write a fresh block file, never mutate the published file before success.
             if (ff.exists(pending.$())) {
                 ff.remove(pending.$());
@@ -349,7 +351,6 @@ public final class SchemaGroupsStore {
                 if (ff.renameDurable(pending.$(), target.$()) != Files.FILES_RENAME_OK) {
                     throw CairoException.critical(ff.errno()).put("Could not save schema groups");
                 }
-                TableUtils.fsyncDirDurable(ff, target.parent().$());
             } finally {
                 ff.removeQuiet(pending.$());
             }
@@ -357,18 +358,16 @@ public final class SchemaGroupsStore {
     }
 
     private void commit(Layout candidate) {
-        persist(candidate);
-        layout = candidate;
-    }
-
-    private void persist(Layout candidate) {
         try (Path path = new Path().of(configuration.getDbRoot()).concat(FILE_NAME)) {
-            writeLayout(configuration, path.$(), candidate);
+            writeLayout(path, candidate);
+            // The rename publishes the layout even if syncing the directory fails.
+            layout = candidate;
+            TableUtils.fsyncDirDurable(configuration.getFilesFacade(), path.parent().$());
         }
     }
 
     private void snapshot0(SecurityContext securityContext, boolean editable, Utf8Sink sink) {
-        Map<Integer, TableToken> tokens = tokens();
+        Map<Integer, TableToken> tokens = hasAssignments() ? tokens() : Map.of();
         sink.putAscii("{\"version\":").putQuoted(layout.version).putAscii(",\"editable\":").put(editable).putAscii(",\"sections\":{");
         boolean comma = false;
         for (TableToken.Type kind : TableToken.Type.values()) {
@@ -414,6 +413,15 @@ public final class SchemaGroupsStore {
             tokens.put(token.getTableId(), token);
         }
         return tokens;
+    }
+
+    private boolean hasAssignments() {
+        for (Section section : layout.sections.values()) {
+            if (!section.assignments.isEmpty()) {
+                return true;
+            }
+        }
+        return false;
     }
 
     private static final class Layout {
