@@ -84,15 +84,6 @@ public final class SchemaGroupsStore {
         }
     }
 
-    private static String kindName(TableToken.Type kind) {
-        return switch (kind) {
-            case TABLE -> "table";
-            case MAT_VIEW -> "matview";
-            case VIEW -> "view";
-            case LIVE_VIEW -> "liveview";
-        };
-    }
-
     /**
      * Loads before name-registry loading. Only an actual restore invalidates the revision.
      */
@@ -170,11 +161,11 @@ public final class SchemaGroupsStore {
         snapshot0(securityContext, !settingsReadOnly && isEditable(securityContext), sink);
     }
 
-    public synchronized void update(SecurityContext securityContext, String json, Utf8Sink sink) {
+    public synchronized boolean tryUpdate(SecurityContext securityContext, String json, Utf8Sink sink) {
         securityContext.authorizeSettings();
         SchemaGroupsRequest request = SchemaGroupsRequest.parse(json);
         if (!layout.version.equals(request.version)) {
-            throw CairoException.schemaGroupsOutOfDate();
+            return false;
         }
         Section current = layout.sections.get(request.kind);
         Layout candidate = switch (request.type) {
@@ -228,6 +219,7 @@ public final class SchemaGroupsStore {
         };
         commit(candidate);
         snapshot0(securityContext, true, sink);
+        return true;
     }
 
     private static String normalize(String value) {
@@ -376,7 +368,7 @@ public final class SchemaGroupsStore {
             }
             comma = true;
             Section section = layout.sections.get(kind);
-            sink.putQuoted(kindName(kind)).putAscii(":{\"groups\":[");
+            sink.putQuoted(SchemaGroupsRequest.kindName(kind)).putAscii(":{\"groups\":[");
             ArrayList<Map.Entry<String, String>> groups = new ArrayList<>(section.groups.entrySet());
             groups.sort(Comparator.comparing(Map.Entry<String, String>::getValue).thenComparing(Map.Entry::getKey));
             boolean groupComma = false;

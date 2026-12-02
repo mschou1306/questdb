@@ -69,13 +69,7 @@ final class SchemaGroupsRequest {
             throw invalid();
         }
         version = required(fields, "version");
-        kind = switch (required(fields, "kind")) {
-            case "table" -> TableToken.Type.TABLE;
-            case "matview" -> TableToken.Type.MAT_VIEW;
-            case "view" -> TableToken.Type.VIEW;
-            case "liveview" -> TableToken.Type.LIVE_VIEW;
-            default -> throw invalid();
-        };
+        kind = parseKind(required(fields, "kind"));
         type = switch (required(fields, "type")) {
             case "create" -> Operation.CREATE;
             case "delete" -> Operation.DELETE;
@@ -99,11 +93,29 @@ final class SchemaGroupsRequest {
         return CairoException.nonCritical().put("Invalid schema groups request");
     }
 
+    static String kindName(TableToken.Type kind) {
+        return switch (kind) {
+            case TABLE -> "table";
+            case MAT_VIEW -> "matview";
+            case VIEW -> "view";
+            case LIVE_VIEW -> "liveview";
+        };
+    }
+
     static SchemaGroupsRequest parse(String json) {
         if (json.length() > SchemaGroupsStore.MAX_REQUEST_BYTES) {
             throw invalid();
         }
         return new SchemaGroupsRequest(json);
+    }
+
+    private static TableToken.Type parseKind(String name) {
+        for (TableToken.Type kind : TableToken.Type.values()) {
+            if (kindName(kind).equals(name)) {
+                return kind;
+            }
+        }
+        throw invalid();
     }
 
     private static String required(Map<String, Object> fields, String key) {

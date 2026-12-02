@@ -166,13 +166,10 @@ public class SchemaGroupsStoreTest extends AbstractCairoTest {
                 threads[i] = new Thread(() -> {
                     try {
                         start.await();
-                        store.update(EDITOR, command(version, "table", "\"type\":\"create\",\"name\":\"Group" + index + "\""), new Utf8StringSink());
-                        successes.incrementAndGet();
-                    } catch (CairoException e) {
-                        if (e.isPreferencesOutOfDateError()) {
-                            conflicts.incrementAndGet();
+                        if (store.tryUpdate(EDITOR, command(version, "table", "\"type\":\"create\",\"name\":\"Group" + index + "\""), new Utf8StringSink())) {
+                            successes.incrementAndGet();
                         } else {
-                            failure.set(e);
+                            conflicts.incrementAndGet();
                         }
                     } catch (Throwable e) {
                         failure.set(e);
@@ -487,7 +484,6 @@ public class SchemaGroupsStoreTest extends AbstractCairoTest {
             Assert.fail("Expected invalid request");
         } catch (CairoException e) {
             Assert.assertFalse(e.isAuthorizationError());
-            Assert.assertFalse(e.isPreferencesOutOfDateError());
             Assert.assertFalse(e.isCritical());
         }
     }
@@ -528,7 +524,7 @@ public class SchemaGroupsStoreTest extends AbstractCairoTest {
 
     private static String update(SchemaGroupsStore store, SecurityContext context, String kind, String operation) {
         Utf8StringSink sink = new Utf8StringSink();
-        store.update(context, command(version(snapshot(store, context)), kind, operation), sink);
+        Assert.assertTrue(store.tryUpdate(context, command(version(snapshot(store, context)), kind, operation), sink));
         return sink.toString();
     }
 

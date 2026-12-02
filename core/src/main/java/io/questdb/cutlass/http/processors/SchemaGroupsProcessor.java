@@ -147,7 +147,10 @@ public final class SchemaGroupsProcessor implements HttpRequestHandler {
                     if (!Utf8s.utf8ToUtf16(state.body.lo(), state.body.hi(), json)) {
                         throw CairoException.nonCritical().put("Invalid schema groups request");
                     }
-                    store.update(context.getSecurityContext(), json.toString(), state.response);
+                    if (!store.tryUpdate(context.getSecurityContext(), json.toString(), state.response)) {
+                        state.status = HTTP_CONFLICT;
+                        state.response.putAscii("{\"error\":\"Schema groups changed\"}");
+                    }
                 }
             } catch (CairoException e) {
                 state.error(e);
@@ -180,9 +183,6 @@ public final class SchemaGroupsProcessor implements HttpRequestHandler {
             if (e.isAuthorizationError()) {
                 status = HTTP_UNAUTHORIZED;
                 response.putAscii("{\"error\":\"Not authorized\"}");
-            } else if (e.isPreferencesOutOfDateError()) {
-                status = HTTP_CONFLICT;
-                response.putAscii("{\"error\":\"Schema groups changed\"}");
             } else if (e.isCritical()) {
                 status = HTTP_INTERNAL_ERROR;
                 LOG.error().$("Could not access schema groups: ").$safe(e.getFlyweightMessage()).$();
